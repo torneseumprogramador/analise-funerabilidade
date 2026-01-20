@@ -10,6 +10,21 @@ Este documento lista as principais vulnerabilidades e riscos de segurança ident
 - **Stack frontend**: Angular 21, SPA com autenticação via JWT armazenado no `localStorage`.
 - **Modelo de segurança esperado**: autenticação por JWT, multi-tenant por `account_id`, rate limiting global via `ThrottlerModule`, webhooks autenticados por secrets.
 
+### Estrutura de Repositórios / Projetos
+
+- **Estado atual**:
+  - O backend (`backend/`), o frontend (`frontend/`) e o webhook proxy (`webhook-proxy/`) estão no **mesmo repositório** (monorepo).
+- **Recomendação de separação de repositórios**:
+  - **Backend (NestJS)**:
+    - Criar um repositório dedicado apenas para o serviço de API/worker (código atual de `backend/`), com seu próprio ciclo de CI/CD, versionamento e hardening.
+  - **Frontend (Angular)**:
+    - Criar um repositório separado para o SPA (código atual de `frontend/`), isolando dependências de build frontend e pipeline de deploy estático.
+  - **Webhook Proxy (Cloudflare Worker)**:
+    - Manter o código de `webhook-proxy/` em um terceiro repositório, focado apenas no worker de proxy de webhooks (KV, tenants, rotas `/webhook` e `/tenants`).
+  - Essa separação permite:
+    - Isolar superfícies de ataque (cada serviço com permissões mínimas necessárias).
+    - Aplicar políticas de segurança, revisão de código e deploy independentes para backend, frontend e proxy de webhooks.
+
 Apesar de existirem boas práticas (uso de `helmet`, CORS restritivo em produção, secrets em variáveis de ambiente, rate limiting), há vulnerabilidades graves que permitem:
 
 - Escalada de privilégios
