@@ -19,6 +19,151 @@ Apesar de existirem boas práticas (uso de `helmet`, CORS restritivo em produç�
 
 ---
 
+## Checklist por Tipo de Vulnerabilidade
+
+### 1. Falhas de Autenticação e Autorização
+
+- **Encontrado (Crítico)**:
+  - Endpoints de WhatsApp (`/whatsapp/*`) totalmente sem autenticação, permitindo operações sensíveis usando apenas `username`.
+  - API de permissões (`/permissions/:userId`) sem controle de papel, permitindo que qualquer usuário autenticado altere permissões de qualquer outro.
+  - Chave de API global (`API_KEY`) que gera um “usuário” com `role: 'admin'` e `is_super_admin: true`, usada em `JwtOrApiKeyGuard`.
+  - Usuário especial `username === 'dev'` em `PermissionsService` com poderes de super admin implícitos sobre boards.
+- **Bom/OK**:
+  - Fluxo de login usa `AuthGuard('local')` + `bcrypt` + JWT com expiração.
+  - Estratégia JWT valida se o usuário está ativo.
+- **Ações recomendadas**:
+  - Colocar `@UseGuards(AuthGuard('jwt'))` (ou guard específico) em todos os endpoints que hoje dependem apenas de `username`.
+  - Centralizar verificação de papel/escopo em um guard ou decorator (`RolesGuard`) e aplicá-lo a rotas administrativas.
+  - Remover ou limitar fortemente o “usuário dev” e a chave `API_KEY` global, adotando chaves escopadas e auditadas.
+
+### 2. Injeção de Código (SQL / NoSQL / Command Injection)
+
+- **SQL Injection**:
+  - O backend usa **Knex** com bindings em praticamente todos os pontos; onde há `raw`, os parâmetros vêm de constantes ou bindings seguros.
+  - Campos de busca (`search` em estatísticas e cards) usam `.whereILike` com interpolação aplicada **antes** da query, fazendo com que Knex trate como parâmetro.
+  - Não há uso direto de strings concatenadas em `whereRaw` com input do usuário.
+- **NoSQL / Command Injection**:
+  - Não há uso de ORMs NoSQL nem de `child_process`, `eval`, `Function`, `exec`, `spawn` no backend.
+- **Conclusão**:
+  - **Nenhum vetor óbvio de SQL/NoSQL/Command Injection foi identificado** na análise estática.
+  - Risco residual depende da correta configuração da conexão e de futuros `raw()`; recomenda‑se manter a regra de nunca concatenar input de usuário em SQL cru.
+
+### 3. Cross-Site Scripting (XSS)
+
+- **Frontend (Angular)**:
+  - Não há uso de `innerHTML`, `DomSanitizer.bypassSecurityTrustHtml` ou padrões semelhantes.
+  - As páginas usam binding Angular padrão (`{{ }}` e property binding), que já escapam HTML por padrão.
+- **Backend**:
+  - API é JSON, sem construção manual de HTML a partir de input do usuário.
+- **Vetores indiretos**:
+  - Conteúdos provenientes de contatos/mensagens podem conter texto arbitrário; se no futuro forem renderizados como HTML (por ex. via `[innerHTML]`), poderão abrir XSS armazenado.
+  - O uso de `localStorage` para JWT aumenta o impacto de um XSS, mesmo que hoje não haja vetores óbvios.
+- **Conclusão**:
+  - **Não foi identificado XSS direto no código atual**, mas qualquer mudança futura que introduza `innerHTML` ou renderização de HTML vindo do backend deve ser cuidadosamente auditada.
+
+### 4. Cross-Site Request Forgery (CSRF)
+
+- **Situação atual**:
+  - A autenticação é feita por **JWT em header `Authorization: Bearer`**, não por cookies.
+  - Não há uso de cookies de sessão nem de CSRF tokens no backend.
+- **Impacto**:
+  - Com o modelo atual (sem cookies de autenticação), o risco de CSRF clássico é baixo.
+  - Se no futuro o JWT for movido para cookie HttpOnly (recomendado para proteção contra XSS), será necessário adicionar proteção CSRF (tokens, SameSite adequado, etc.).
+- **Conclusão**:
+  - **Não há CSRF clássico hoje** devido ao modelo de autenticação, mas o tema deve ser revisitado se o mecanismo de sessão mudar.
+
+### 5. Falhas de Configuração de Segurança
+
+- **Positivas**:
+  - Uso de `helmet` com vários headers de segurança ativados.
+  - `contentSecurityPolicy` desativado apenas em dev; em produção segue o default do Helmet.
+  - `CORS_ORIGIN='*'` é explicitamente bloqueado em produção.
+  - `ThrottlerModule` configurado globalmente com três buckets (short, medium, long).
+  - Webhooks N8N e Meta validados via secretos (`N8N_WEBHOOK_SECRET`, `META_WHATSAPP_VERIFY_TOKEN`, `META_APP_SECRET`).
+- **Problemas**:
+  - Ausência de `ValidationPipe` global – qualquer payload passa sem validação estruturada.
+  - `@SkipThrottle()` aplicado em webhooks, deixando-os sem rate limit em nível de aplicação.
+  - Websocket gateway com CORS dependente de `CORS_ORIGIN`; configuração incorreta pode abrir conexões de domínios não confiáveis.
+- **Conclusão**:
+  - **Existem boas configurações base**, mas a ausência de validação global e a desativação de throttling em rotas críticas são pontos fracos.
+
+### 6. Dependências Vulneráveis
+
+- **O que foi verificado**:
+  - Foi feita apenas inspeção estática dos `package.json` (backend, frontend e `webhook-proxy`).
+  - As versões usadas (NestJS 11, Angular 21, socket.io 4.8.x, axios 1.13.x, etc.) são relativamente recentes.
+- **Limitações**:
+  - **Não foi possível rodar `npm audit` / `pnpm audit` / scanners SCA** neste ambiente (sem acesso à base de vulnerabilidades em tempo real).
+  - Portanto, **não há garantia** de que não existam CVEs conhecidas afetando as versões atuais.
+- **Recomendações**:
+  - Rodar em ambiente de CI / dev:
+    - `npm audit --omit=dev` no backend e frontend.
+    - `npm outdated` para avaliar updates menores/patch.
+  - Considerar o uso de ferramentas SCA contínuas (Dependabot, Renovate, Snyk, etc.).
+
+### 7. Exposição de Dados Sensíveis
+
+- **Identificado**:
+  - Senhas de usuários em texto claro (`visible_password`) no banco.
+  - `users.instance_token` (token de instância do WhatsApp Uazapi) armazenado em texto claro via `UsersService.updateInstanceToken`.
+  - Tokens de WhatsApp Meta:
+    - `whatsapp_meta_connections.access_token` armazenado em texto claro no banco.
+    - `META_SYSTEM_USER_TOKEN` mantido apenas em variável de ambiente (OK), mas usado extensivamente em chamadas externas.
+  - Logs contendo:
+    - IDs de usuários, usernames, roles.
+    - Mensagens de erro completas de APIs externas (podendo conter detalhes internos).
+- **Riscos**:
+  - Vazamento de backups ou dumps de banco expõem:
+    - Senhas reais (por causa de `visible_password`).
+    - Tokens de integrações com WhatsApp/Uazapi/Meta.
+- **Ações recomendadas**:
+  - Remover `visible_password` e resetar senhas dos usuários afetados.
+  - Criptografar em repouso tokens de integrações (campo criptografado na tabela, com chave de criptografia gerenciada).
+  - Reduzir a verbosidade de logs em produção e mascarar campos sensíveis.
+
+### 8. Quebra de Controle de Acesso
+
+- **Casos principais**:
+  - Atualização de canal de contatos (`updateContactChannel`) sem verificação de `account_id`.
+  - API de permissões permitindo auto‑elevação de privilégios.
+  - Endpoints WhatsApp expondo operações críticas baseadas apenas em `username`.
+  - Possíveis consultas/atualizações em outros services que usam somente `id` sem `account_id` (risco multi‑tenant).
+- **Conclusão**:
+  - **Há múltiplas quebras de controle de acesso**, tanto horizontais (entre usuários da mesma conta) quanto verticais (seller → admin).
+  - É necessário um esforço de revisão sistemática das queries e de quem pode chamar cada endpoint.
+
+### 9. Falta de Criptografia Adequada
+
+- **Positivo**:
+  - Uso de `bcrypt` com salt para hash de senhas na coluna `password`.
+  - Uso de HTTPS/TLS pressuposto na infra (não gerenciado diretamente pelo código).
+- **Problemas**:
+  - Armazenamento em texto claro de:
+    - Senhas (`visible_password`).
+    - Tokens de acesso a integrações (WhatsApp Meta, Uazapi).
+  - Não há criptografia em repouso desses segredos no banco.
+- **Recomendações**:
+  - Manter apenas hashes irreversíveis para senhas.
+  - Introduzir camada de criptografia simétrica para tokens sensíveis no banco, com rotação de chaves.
+
+### 10. Logging e Monitoramento Insuficientes
+
+- **Pontos positivos**:
+  - `AllExceptionsFilter` centraliza e estrutura logs de erro.
+  - `ActivityLogsService` registra eventos de negócio relevantes (criação/remoção de anexos, ações em cards etc.).
+  - Diversos serviços logam operações importantes (WhatsApp, webhooks, worker/proxy).
+- **Possíveis melhorias**:
+  - Não há camadas explícitas de:
+    - Detecção de tentativas repetidas de login (além do Throttler genérico).
+    - Alertas em caso de falhas de autenticação repetidas ou erros críticos (integrado a sistemas de monitoramento).
+  - Logs podem conter dados sensíveis se não forem sanitizados antes de ir para provedores externos.
+- **Conclusão**:
+  - **Logging existe e é razoavelmente estruturado**, mas faltam:
+    - Integração com ferramentas de observabilidade/alertas.
+    - Uma política clara de mascaramento de dados sensíveis e retenção de logs.
+
+---
+
 ## Backend – Vulnerabilidades Críticas
 
 - **Armazenamento de senhas em texto claro (`visible_password`)**
@@ -203,4 +348,3 @@ Apesar de existirem boas práticas (uso de `helmet`, CORS restritivo em produç�
 O projeto já possui diversas boas práticas (Helmet, Throttler, CORS configurável, uso de JWT, secrets via `.env`), mas as vulnerabilidades críticas destacadas (principalmente **senhas em texto claro**, **endpoints WhatsApp públicos**, **escalada de privilégios via permissões** e **chave de API global superadmin**) expõem a aplicação a comprometimento total em caso de exploração.
 
 As correções sugeridas acima devem ser priorizadas em ordem de gravidade, começando pelas que podem levar à tomada completa do ambiente ou vazamento massivo de dados.
-
